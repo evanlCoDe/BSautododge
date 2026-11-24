@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Union
+from typing import Iterable, Union
 
 from pynput.keyboard import Controller, Key
 
@@ -55,6 +55,17 @@ class KeyboardEvents:
         if resolved_key in self._held_keys:
             self._controller.release(resolved_key)
             self._held_keys.remove(resolved_key)
+
+    def set_held_keys(self, keys: Iterable[KeyName]) -> None:
+        """Make the held-key set match ``keys``, releasing conflicts first."""
+        target_keys = {self._resolve_key(key) for key in keys}
+        for key in tuple(self._held_keys - target_keys):
+            self._controller.release(key)
+            self._held_keys.remove(key)
+
+        for key in tuple(target_keys - self._held_keys):
+            self._controller.press(key)
+            self._held_keys.add(key)
 
     def release_all(self) -> None:
         """Release every key currently held by this instance."""

@@ -1,14 +1,30 @@
 
-from PySide6.QtWidgets import QMainWindow, QLabel, QWidget, QVBoxLayout, QHBoxLayout, QSpinBox, QPushButton
+from PySide6.QtWidgets import (
+    QMainWindow,
+    QLabel,
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QSpinBox,
+    QPlainTextEdit,
+)
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QImage, QPixmap
-import cv2
 import time
+import cv2
 
 from capture.screen_capture import ScreenCapture
+from control.dodge_executor import DodgeExecutor
 from control.keyboard_events import KeyboardEvents
+from tracking.dodge_planner import DodgePlanner
+from tracking.bullet_debug_overlay import (
+    draw_bullet_debug_overlay,
+    format_bullet_debug,
+)
 from tracking.player_tracker import PlayerTracker
 from tracking.roi_manager import ROIManager
+from tracking.threat_geometry import intersecting_threats
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -19,22 +35,19 @@ class MainWindow(QMainWindow):
         self.manager = ROIManager()
         self.player_tracker = PlayerTracker()
         self.keyboard = KeyboardEvents()
-        self.key_sequence_started_at = time.monotonic()
-        self.key_sequence_state = 0
-        
-        self.key_sequence_steps = (
-            # t, keys_to_release, keys_to_press
-            (0.0, [], ["w", "a", "s", "d"]),
-            (0.3, ["w", "s", "d"], ["a"]),
-            (0.5, [], ["w", "a", "s", "d"])
-            
-        )
-        
-
+        self.dodge_planner = DodgePlanner()
+        self.dodge_executor = DodgeExecutor(self.keyboard, self.dodge_planner)
 
         self.label = QLabel()
         self.label.setAlignment(Qt.AlignCenter)
         self.label.setScaledContents(True)
+
+        self.bullet_debug = QPlainTextEdit()
+        self.bullet_debug.setReadOnly(True)
+        self.bullet_debug.setMaximumHeight(110)
+        self.bullet_debug.setLineWrapMode(
+            QPlainTextEdit.LineWrapMode.WidgetWidth
+        )
 
         self.width_spin = QSpinBox()
         self.width_spin.setRange(100, self.cap.max_width)
@@ -48,8 +61,30 @@ class MainWindow(QMainWindow):
         self.height_spin.setSuffix(" px")
         self.height_spin.valueChanged.connect(self.update_region)
 
+        self.left_spin = QSpinBox()
+        self.left_spin.setRange(
+            self.cap.monitor_left,
+            self.cap.monitor_left + self.cap.max_width - self.cap.width,
+        )
+        self.left_spin.setValue(self.cap.left)
+        self.left_spin.setSuffix(" px")
+        self.left_spin.valueChanged.connect(self.update_region)
+
+        self.top_spin = QSpinBox()
+        self.top_spin.setRange(
+            self.cap.monitor_top,
+            self.cap.monitor_top + self.cap.max_height - self.cap.height,
+        )
+        self.top_spin.setValue(self.cap.top)
+        self.top_spin.setSuffix(" px")
+        self.top_spin.valueChanged.connect(self.update_region)
+
         controls = QWidget()
         controls_layout = QHBoxLayout()
+        controls_layout.addWidget(QLabel("Left:"))
+        controls_layout.addWidget(self.left_spin)
+        controls_layout.addWidget(QLabel("Top:"))
+        controls_layout.addWidget(self.top_spin)
         controls_layout.addWidget(QLabel("Width:"))
         controls_layout.addWidget(self.width_spin)
         controls_layout.addWidget(QLabel("Height:"))
@@ -61,6 +96,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout()
         layout.addWidget(controls)
         layout.addWidget(self.label)
+        layout.addWidget(self.bullet_debug)
         central.setLayout(layout)
         self.setCentralWidget(central)
 
@@ -73,84 +109,101 @@ class MainWindow(QMainWindow):
     def update_region(self):
         width = self.width_spin.value()
         height = self.height_spin.value()
-        self.cap.set_region(width, height)
+        self.left_spin.setRange(
+            self.cap.monitor_left,
+            self.cap.monitor_left + self.cap.max_width - width,
+        )
+        self.top_spin.setRange(
+            self.cap.monitor_top,
+            self.cap.monitor_top + self.cap.max_height - height,
+        )
+        self.cap.set_region(
+            width,
+            height,
+            self.left_spin.value(),
+            self.top_spin.value(),
+        )
         self.statusBar().showMessage(f"Capture region: {width}x{height}")
 
     def tick(self):
-        # self._run_key_sequence()
-        frame = self.cap.grab()        
-        
-        # Update player tracker
+        frame = self.cap.grab()
+        now = time.monotonic()
         player_position = self.player_tracker.update(frame)
         self.player_tracker.draw(frame)
+        self.manager.update(frame)
+        player_box = self.player_tracker.last_box
+        prediction_tracks = [
+            track
+            for track in self.manager.trackers
+            if track.confirmed
+            and track.missed <= 3
+            and track.predicted_point is not None
+        ]
+        threats = intersecting_threats(player_box, prediction_tracks, margin=10)
 
-        rois = self.manager.update(frame, player_position)
+        movement = self.dodge_executor.update(
+            now,
+            player_position,
+            threats,
+            frame.shape,
+            player_box,
+            prediction_tracks,
+            active_track_ids=[
+                track.track_id
+                for track in self.manager.trackers
+            ],
+        )
 
+        draw_bullet_debug_overlay(frame, self.manager.trackers)
 
-        # Display detector ROIs in blue on the captured frame.
-        for x, y, w, h in rois:
-            cv2.rectangle(frame, (x, y), (x + w, y + h), (255, 0, 0), 2)
- # A tracker predicts 150 frames ahead.  Convert that displacement to a
-        # 500 ms horizon (about 15 frames at this window's 33 ms update rate).
-        if player_position is not None:
-            prediction_frames = 150
-            horizon_frames = 500 / self.timer.interval()
+        if threats and player_box is not None:
+            x, y, width, height = player_box
+            cv2.rectangle(
+                frame,
+                (x - 3, y - 3),
+                (x + width + 3, y + height + 3),
+                (0, 0, 255),
+                3,
+            )
+            cv2.putText(
+                frame,
+                "THREAT LINE INTERSECTS PLAYER",
+                (max(0, x), max(20, y - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (0, 0, 255),
+                2,
+            )
 
-            for threat in self.manager.trackers:
-                if threat.center is None or threat.predicted_point is None:
-                    continue
-
-                # `predicted_point - center` is the threat's projected motion.
-                speed_x = (threat.predicted_point[0] - threat.center[0]) / prediction_frames
-                speed_y = (threat.predicted_point[1] - threat.center[1]) / prediction_frames
-                future_position = (
-                    threat.center[0] + speed_x * horizon_frames,
-                    threat.center[1] + speed_y * horizon_frames,
-                )
-
-                # Account for both the player marker and the tracked threat's
-                # bounding box when deciding whether their paths collide.
-                _, _, threat_w, threat_h = threat.roi
-                hit_radius = 30 + max(threat_w, threat_h) / 2
-                # Check the entire predicted path, not only the point where
-                # the threat will be after 500 ms.  This catches bullets that
-                # pass through the player before reaching that endpoint.
-                path_x = future_position[0] - threat.center[0]
-                path_y = future_position[1] - threat.center[1]
-                path_length_squared = path_x ** 2 + path_y ** 2
-
-                if path_length_squared:
-                    progress = (
-                        (player_position[0] - threat.center[0]) * path_x
-                        + (player_position[1] - threat.center[1]) * path_y
-                    ) / path_length_squared
-                    progress = max(0.0, min(1.0, progress))
-                    closest_point = (
-                        threat.center[0] + path_x * progress,
-                        threat.center[1] + path_y * progress,
-                    )
-                else:
-                    closest_point = threat.center
-
-                closest_distance = (
-                    (closest_point[0] - player_position[0]) ** 2
-                    + (closest_point[1] - player_position[1]) ** 2
-                ) ** 0.5
-
-                if closest_distance <= hit_radius:
-                    pass
-                    # cv2.circle(frame, threat.center, 100,(0, 0, 255), 2)
-                    # self._run_key_sequence()
-                    # print(f"Threat at {threat.center} predicted to hit player at {player_position} in 500 ms. Closest path distance: {closest_distance:.2f}, Hit radius: {hit_radius:.2f}")
-                elif self.key_sequence_state < 1 or self.key_sequence_state >= len(self.key_sequence_steps):
-                    self.key_sequence_started_at = time.monotonic()
-                    self.key_sequence_state =0
+        active = self.dodge_executor.active_dodge
+        executor_status = "EXECUTOR: ACTIVE" if active is not None else "EXECUTOR: IDLE"
+        if active is not None:
+            remaining = max(0.0, active["until"] - now)
+            executor_status += (
+                f" {active['direction'].upper()} {remaining:.1f}s"
+            )
+        cv2.putText(
+            frame,
+            executor_status,
+            (10, 25),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 0, 255) if active is not None else (0, 255, 255),
+            2,
+        )
 
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb.shape
         bytes_per_line = ch * w
         qimg = QImage(rgb.data, w, h, bytes_per_line, QImage.Format_RGB888)
         self.label.setPixmap(QPixmap.fromImage(qimg))
+        bullet_debug_text = format_bullet_debug(
+            self.manager.trackers,
+            self.manager.projectile_candidate_count,
+            self.manager.motion_candidate_count,
+        )
+        if self.bullet_debug.toPlainText() != bullet_debug_text:
+            self.bullet_debug.setPlainText(bullet_debug_text)
 
         # show another window with the diff image from RoiDetector
         # if self.manager.detector.diff_img is not None:
@@ -194,23 +247,14 @@ class MainWindow(QMainWindow):
 
             self.binary_window.setPixmap(QPixmap.fromImage(binary_qimg.copy()))
 
-        self.statusBar().showMessage(f"Capture region: {self.cap.width}x{self.cap.height}  ROIs={len(rois)}  FPS~30")
-
-    def _run_key_sequence(self):
-        """Hold WASD after 10 seconds, then leave only D held after 3 more."""
-        elapsed = time.monotonic() - self.key_sequence_started_at
-        # print(f"Elapsed time: {elapsed:.2f} seconds, Key sequence state: {self.key_sequence_state}")
-        # print(f"Key sequence steps: {self.key_sequence_steps}")
-        
-        if self.key_sequence_state < len(self.key_sequence_steps) and elapsed >= self.key_sequence_steps[self.key_sequence_state][0]:
-            for key in self.key_sequence_steps[self.key_sequence_state][1]:
-                self.keyboard.key_up(key)
-            for key in self.key_sequence_steps[self.key_sequence_state][2]:
-                self.keyboard.key_down(key)
-            self.key_sequence_state += 1
-            print(f"Key sequence step {self.key_sequence_state} executed at {elapsed:.2f} seconds.")
-
-            
+        self.statusBar().showMessage(
+            f"Capture region: {self.cap.width}x{self.cap.height}  "
+            f"Player={self.player_tracker.tracking_source}  "
+            f"confirmed bullets={sum(track.missed == 0 and track.confirmed for track in self.manager.trackers)}  "
+            f"active tracks={len(self.manager.trackers)}  "
+            f"line threats={len(threats)}  "
+            f"{movement}  {executor_status}"
+        )
 
     def closeEvent(self, event):
         self.keyboard.release_all()
